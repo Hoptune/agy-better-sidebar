@@ -3,6 +3,8 @@
  */
 (() => {
   const apiFetch = window.sidecar?.fetch ? window.sidecar.fetch.bind(window.sidecar) : fetch;
+  const IS_STANDALONE =
+    !window.sidecar?.fetch || new URLSearchParams(window.location.search).get('standalone') === '1';
   const $ = (id) => document.getElementById(id);
 
   const PREFS_VERSION = '2';
@@ -24,6 +26,7 @@
 
   const STATE = {
     workspaces: [],
+    workspaceSyncVersion: 0,
     currentRoot: '',
     currentDir: '',
     isGitRepo: false,
@@ -78,6 +81,12 @@
 
   // ---------- 主题同步 ----------
   function syncTheme() {
+    const hostBg = getComputedStyle(document.documentElement).getPropertyValue('--background').trim();
+    if (!hostBg) {
+      const prefersDark = window.matchMedia?.('(prefers-color-scheme: dark)').matches;
+      document.documentElement.dataset.theme = prefersDark ? 'dark' : 'light';
+      return;
+    }
     const probe = document.createElement('span');
     probe.style.cssText = 'position:absolute;visibility:hidden;color:var(--background, #ffffff)';
     document.documentElement.appendChild(probe);
@@ -95,6 +104,7 @@
     attributes: true,
     attributeFilter: ['style'],
   });
+  window.matchMedia?.('(prefers-color-scheme: dark)')?.addEventListener?.('change', syncTheme);
 
   // ---------- 工具函数 ----------
   const esc = (s) =>
@@ -288,10 +298,17 @@
       opt.value = '';
       opt.textContent = '未检测到工作区';
       select.appendChild(opt);
+      document.title = 'Better Sidebar · 文件工作台';
       return;
     }
 
     const curWs = STATE.workspaces.find((w) => w.path === STATE.currentRoot) || STATE.workspaces[0];
+    if (curWs) {
+      document.title =
+        STATE.isGitRepo && STATE.gitBranch
+          ? `Better Sidebar · ${curWs.name} · ${STATE.gitBranch}`
+          : `Better Sidebar · ${curWs.name}`;
+    }
     if (STATE.isGitRepo && STATE.gitBranch && curWs) {
       const branchGroup = document.createElement('optgroup');
       branchGroup.label = 'Git 分支';
@@ -394,6 +411,9 @@
     try {
       const data = await apiGet('/api/workspaces', { uris: JSON.stringify(uris || []) });
       STATE.workspaces = data.workspaces || [];
+      if (Number.isFinite(data.syncVersion)) {
+        STATE.workspaceSyncVersion = data.syncVersion;
+      }
       if (STATE.workspaces.length === 0) {
         renderWorkspaceSelect();
         $('tree-list').innerHTML = '<div class="tree-empty">当前对话暂未关联本地工作区目录。</div>';
@@ -4656,6 +4676,15 @@
       showToast('目录已刷新');
     });
 
+    const popoutBtn = $('btn-popout');
+    if (popoutBtn) {
+      if (IS_STANDALONE) {
+        popoutBtn.classList.add('hidden');
+      } else {
+        popoutBtn.addEventListener('click', popOutWindow);
+      }
+    }
+
     $('btn-new-file').addEventListener('click', () => showInlineCreate('touch'));
     $('btn-new-folder').addEventListener('click', () => showInlineCreate('mkdir'));
     $('inline-create-cancel').addEventListener('click', hideInlineCreate);
@@ -4792,11 +4821,36 @@
     });
   }
 
+  // ---------- 独立窗口弹出 ----------
+  async function popOutWindow() {
+    const activeTab = getActiveTab();
+    const activeFile =
+      activeTab && !activeTab.isAllDiff && activeTab.file ? activeTab.file.path : '';
+    try {
+      const res = await apiPost('/api/window/popout', {
+        root: STATE.currentRoot,
+        activeFile,
+        uris: STATE.workspaces.map((w) => w.path),
+      });
+      if (res.mode === 'app-window') {
+        showToast(`已在独立窗口打开 (${res.browser})`);
+      } else {
+        showToast('未检测到 Chrome/Chromium，已在默认浏览器打开');
+      }
+    } catch (err) {
+      showToast(`打开独立窗口失败：${err.message}`);
+    }
+  }
+
   // ---------- 启动 ----------
   async function boot() {
     applyLayout(STATE.layout);
     initResizer();
     bindEvents();
+
+    const initParams = new URLSearchParams(window.location.search);
+    const initialRoot = initParams.get('root') || '';
+    const initialFile = initParams.get('file') || '';
 
     if (window.sidecar?.onWorkspaceChange) {
       window.sidecar.onWorkspaceChange((uris) => {
@@ -4806,9 +4860,36 @@
     const uris = window.sidecar?.getWorkspaceUris ? await window.sidecar.getWorkspaceUris() : [];
     await loadWorkspaces(uris);
 
+    if (IS_STANDALONE) {
+      if (
+        initialRoot &&
+        STATE.workspaces.some((w) => w.path === initialRoot) &&
+        STATE.currentRoot !== initialRoot
+      ) {
+        await switchWorkspace(initialRoot);
+      }
+      if (initialFile) {
+        await openFile(initialFile).catch(() => {});
+      }
+      if (initialRoot || initialFile) {
+        try {
+          window.history.replaceState({}, '', '/?standalone=1');
+        } catch {}
+      }
+    }
+
     // 定时静默刷新当前展开目录和 Git 状态（3 秒）
-    STATE.refreshTimer = setInterval(() => {
-      if (!document.hidden && STATE.currentRoot && STATE.searchResults === null) {
+    STATE.refreshTimer = setInterval(async () => {
+      if (document.hidden) return;
+      if (IS_STANDALONE) {
+        try {
+          const sync = await apiGet('/api/window/sync');
+          if (Number.isFinite(sync.syncVersion) && sync.syncVersion > STATE.workspaceSyncVersion) {
+            await loadWorkspaces([]);
+          }
+        } catch {}
+      }
+      if (STATE.currentRoot && STATE.searchResults === null) {
         refreshTree();
       }
     }, 3000);

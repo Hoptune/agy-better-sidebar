@@ -4,7 +4,8 @@
   "type": "module",
   "description": "Better Sidebar UI extension for Antigravity",
   "scripts": {
-    "test": "node --test *.test.mjs"
+    "test": "node --test *.test.mjs",
+    "window": "node main.mjs --standalone"
   },
   "dependencies": {
     "dompurify": "^3.4.18",

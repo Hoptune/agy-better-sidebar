@@ -18,7 +18,7 @@ import {
 import { homedir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { SidecarApp, Response } from 'sidecar_sdk';
+import { RouteResponse, createStandaloneServer, launchFramelessWindow } from './standalone.mjs';
 import {
   MAX_TEXT_BYTES,
   MAX_UNTRACKED_DIFF_BYTES,
@@ -33,6 +33,19 @@ import {
   resolveInsideRoot,
   searchWorkspace,
 } from './core.mjs';
+
+const isCliStandalone = process.argv.includes('--standalone');
+let SidecarApp = null;
+let SidecarResponse = null;
+if (!isCliStandalone) {
+  try {
+    const sdk = await import('sidecar_sdk');
+    SidecarApp = sdk.SidecarApp;
+    SidecarResponse = sdk.Response;
+  } catch (err) {
+    console.error('[better-sidebar] sidecar_sdk unavailable, running standalone:', err.message);
+  }
+}
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const OFFICE_SCRIPT = join(__dirname, 'office_preview.py');
@@ -277,7 +290,7 @@ function resolvePdfTarget(rootInput, pathInput) {
   const resolved = resolveInsideRoot(rootInput, pathInput);
   if (!resolved || !existsSync(resolved.target)) {
     return {
-      errorResp: new Response(JSON.stringify({ error: 'PDF 文件不存在或超出工作区范围' }), {
+      errorResp: new RouteResponse(JSON.stringify({ error: 'PDF 文件不存在或超出工作区范围' }), {
         status: 404,
         contentType: 'application/json',
       }),
@@ -286,7 +299,7 @@ function resolvePdfTarget(rootInput, pathInput) {
   const st = statSync(resolved.target);
   if (!st.isFile() || extname(resolved.target).toLowerCase() !== '.pdf') {
     return {
-      errorResp: new Response(JSON.stringify({ error: '目标不是有效的 PDF 文件' }), {
+      errorResp: new RouteResponse(JSON.stringify({ error: '目标不是有效的 PDF 文件' }), {
         status: 400,
         contentType: 'application/json',
       }),
@@ -294,7 +307,7 @@ function resolvePdfTarget(rootInput, pathInput) {
   }
   if (st.size > MAX_MEDIA_BYTES) {
     return {
-      errorResp: new Response(JSON.stringify({ error: 'PDF 文件超过 50 MB，请使用系统应用打开。' }), {
+      errorResp: new RouteResponse(JSON.stringify({ error: 'PDF 文件超过 50 MB，请使用系统应用打开。' }), {
         status: 400,
         contentType: 'application/json',
       }),
@@ -364,7 +377,7 @@ function resolveImageTarget(rootInput, pathInput) {
   const resolved = resolveInsideRoot(rootInput, pathInput);
   if (!resolved || !existsSync(resolved.target)) {
     return {
-      errorResp: new Response(JSON.stringify({ error: '图片文件不存在或超出工作区范围' }), {
+      errorResp: new RouteResponse(JSON.stringify({ error: '图片文件不存在或超出工作区范围' }), {
         status: 404,
         contentType: 'application/json',
       }),
@@ -374,7 +387,7 @@ function resolveImageTarget(rootInput, pathInput) {
   const ext = extname(resolved.target).toLowerCase();
   if (!st.isFile() || !IMAGE_EXTS.has(ext)) {
     return {
-      errorResp: new Response(JSON.stringify({ error: '目标不是支持的图片文件' }), {
+      errorResp: new RouteResponse(JSON.stringify({ error: '目标不是支持的图片文件' }), {
         status: 400,
         contentType: 'application/json',
       }),
@@ -384,7 +397,7 @@ function resolveImageTarget(rootInput, pathInput) {
   if (st.size > limit) {
     const mb = Math.round(limit / (1024 * 1024));
     return {
-      errorResp: new Response(JSON.stringify({ error: `图片文件超过 ${mb} MB，请使用系统应用打开。` }), {
+      errorResp: new RouteResponse(JSON.stringify({ error: `图片文件超过 ${mb} MB，请使用系统应用打开。` }), {
         status: 400,
         contentType: 'application/json',
       }),
@@ -798,24 +811,92 @@ function listDirectory(root, dir, showHidden, gitStatuses) {
   return items;
 }
 
-const app = new SidecarApp();
+const app = SidecarApp ? new SidecarApp() : null;
+const standaloneRoutes = new Map();
+let standaloneServerPromise = null;
+let syncedWorkspaces = [];
+let workspaceSyncVersion = 0;
 
-app.page('/', () => readFileSync(join(__dirname, 'index.html'), 'utf-8'));
+function toSidecarResponse(result) {
+  if (SidecarResponse && result instanceof RouteResponse) {
+    return new SidecarResponse(result.body, {
+      status: result.status,
+      contentType: result.contentType,
+      headers: result.headers,
+    });
+  }
+  return result;
+}
 
-app.api(
+function registerPage(urlPath, handler) {
+  standaloneRoutes.set(`GET ${urlPath}`, { handler, isPage: true });
+  if (app) {
+    app.page(urlPath, handler);
+  }
+}
+
+function registerApi(urlPath, handler, method = 'GET') {
+  const upperMethod = String(method || 'GET').toUpperCase();
+  standaloneRoutes.set(`${upperMethod} ${urlPath}`, { handler, isPage: false });
+  if (app) {
+    app.api(urlPath, async (data) => toSidecarResponse(await handler(data)), upperMethod);
+  }
+}
+
+function syncWorkspaceRoots(rawList) {
+  if (!Array.isArray(rawList) || rawList.length === 0) return syncedWorkspaces;
+  const next = [];
+  const seen = new Set();
+  for (const raw of rawList) {
+    const p = uriToPath(raw);
+    const valid = registerRoot(p);
+    if (valid && !seen.has(valid)) {
+      seen.add(valid);
+      next.push(valid);
+    }
+  }
+  if (next.length === 0) return syncedWorkspaces;
+  const prevKey = syncedWorkspaces.join('\0');
+  const nextKey = next.join('\0');
+  if (prevKey !== nextKey) {
+    syncedWorkspaces = next;
+    workspaceSyncVersion++;
+  }
+  return syncedWorkspaces;
+}
+
+function ensureStandaloneServer() {
+  if (!standaloneServerPromise) {
+    const preferredPort = Number.parseInt(process.env.BETTER_SIDEBAR_PORT || '47921', 10) || 47921;
+    standaloneServerPromise = createStandaloneServer({
+      routes: standaloneRoutes,
+      preferredPort,
+    }).catch((err) => {
+      standaloneServerPromise = null;
+      throw err;
+    });
+  }
+  return standaloneServerPromise;
+}
+
+const cliWorkspaceArg = process.argv.slice(2).find((a) => !a.startsWith('-')) || '';
+
+registerPage('/', () => readFileSync(join(__dirname, 'index.html'), 'utf-8'));
+
+registerApi(
   '/styles.css',
   () =>
-    new Response(readFileSync(join(__dirname, 'styles.css'), 'utf-8'), {
+    new RouteResponse(readFileSync(join(__dirname, 'styles.css'), 'utf-8'), {
       contentType: 'text/css; charset=utf-8',
       headers: { 'Cache-Control': 'no-cache' },
     }),
   'GET'
 );
 
-app.api(
+registerApi(
   '/app.js',
   () =>
-    new Response(readFileSync(join(__dirname, 'app.js'), 'utf-8'), {
+    new RouteResponse(readFileSync(join(__dirname, 'app.js'), 'utf-8'), {
       contentType: 'application/javascript; charset=utf-8',
       headers: { 'Cache-Control': 'no-cache' },
     }),
@@ -826,13 +907,13 @@ app.api(
 function registerStaticFile(urlPath, filePath, contentType) {
   if (!existsSync(filePath)) return;
   let cache = null;
-  app.api(
+  registerApi(
     urlPath,
     () => {
       if (cache === null) {
         cache = readFileSync(filePath);
       }
-      return new Response(cache, {
+      return new RouteResponse(cache, {
         contentType,
         headers: { 'Cache-Control': 'public, max-age=86400' },
       });
@@ -883,7 +964,7 @@ if (existsSync(katexFontsDir)) {
   }
 }
 
-app.api(
+registerApi(
   '/api/workspaces',
   async (data) => {
     let rawUris = [];
@@ -905,8 +986,20 @@ app.api(
         workspaces.push({ name: basename(valid) || valid, path: valid, isFallback: false });
       }
     }
+    if (workspaces.length > 0) {
+      syncWorkspaceRoots(workspaces.map((w) => w.path));
+    } else if (syncedWorkspaces.length > 0) {
+      for (const p of syncedWorkspaces) {
+        const valid = registerRoot(p);
+        if (valid && !seen.has(valid)) {
+          seen.add(valid);
+          workspaces.push({ name: basename(valid) || valid, path: valid, isFallback: false });
+        }
+      }
+    }
     if (workspaces.length === 0) {
       const candidates = [
+        cliWorkspaceArg,
         process.env.BETTER_SIDEBAR_DEFAULT_WORKSPACE,
         process.cwd(),
         homedir(),
@@ -927,12 +1020,12 @@ app.api(
         ws.branch = info.branch;
       })
     );
-    return { workspaces };
+    return { workspaces, syncVersion: workspaceSyncVersion };
   },
   'GET'
 );
 
-app.api(
+registerApi(
   '/api/tree',
   async (data) => {
     const rootInput = typeof data.root === 'string' ? data.root : '';
@@ -942,7 +1035,7 @@ app.api(
 
     const resolved = resolveInsideRoot(rootInput, dirInput);
     if (!resolved) {
-      return new Response(JSON.stringify({ error: '工作区目录不存在或无权限访问' }), {
+      return new RouteResponse(JSON.stringify({ error: '工作区目录不存在或无权限访问' }), {
         status: 400,
         contentType: 'application/json',
       });
@@ -965,13 +1058,13 @@ app.api(
   'GET'
 );
 
-app.api(
+registerApi(
   '/api/git/status',
   async (data) => {
     const rootInput = typeof data.root === 'string' ? data.root : '';
     const validRoot = registerRoot(rootInput);
     if (!validRoot) {
-      return new Response(JSON.stringify({ error: '工作区目录不存在或无权限访问' }), {
+      return new RouteResponse(JSON.stringify({ error: '工作区目录不存在或无权限访问' }), {
         status: 400,
         contentType: 'application/json',
       });
@@ -983,14 +1076,14 @@ app.api(
   'GET'
 );
 
-app.api(
+registerApi(
   '/api/git/diff',
   async (data) => {
     const rootInput = typeof data.root === 'string' ? data.root : '';
     const pathInput = typeof data.path === 'string' ? data.path.trim() : '';
     const validRoot = registerRoot(rootInput);
     if (!validRoot) {
-      return new Response(JSON.stringify({ error: '工作区目录不存在或无权限访问' }), {
+      return new RouteResponse(JSON.stringify({ error: '工作区目录不存在或无权限访问' }), {
         status: 400,
         contentType: 'application/json',
       });
@@ -1000,7 +1093,7 @@ app.api(
     if (pathInput) {
       const resolved = resolveInsideRoot(validRoot, pathInput);
       if (!resolved) {
-        return new Response(JSON.stringify({ error: '路径超出工作区范围' }), {
+        return new RouteResponse(JSON.stringify({ error: '路径超出工作区范围' }), {
           status: 400,
           contentType: 'application/json',
         });
@@ -1013,20 +1106,20 @@ app.api(
   'GET'
 );
 
-app.api(
+registerApi(
   '/api/git/checkout',
   async (data) => {
     const rootInput = typeof data.root === 'string' ? data.root : '';
     const targetBranch = typeof data.branch === 'string' ? data.branch.trim() : '';
     const validRoot = registerRoot(rootInput);
     if (!validRoot) {
-      return new Response(JSON.stringify({ error: '工作区目录不存在或无权限访问' }), {
+      return new RouteResponse(JSON.stringify({ error: '工作区目录不存在或无权限访问' }), {
         status: 400,
         contentType: 'application/json',
       });
     }
     if (!isValidBranchName(targetBranch)) {
-      return new Response(JSON.stringify({ error: '无效的分支名称' }), {
+      return new RouteResponse(JSON.stringify({ error: '无效的分支名称' }), {
         status: 400,
         contentType: 'application/json',
       });
@@ -1034,13 +1127,13 @@ app.api(
 
     const branchInfo = await getGitBranchInfo(validRoot);
     if (!branchInfo.isGitRepo) {
-      return new Response(JSON.stringify({ error: '当前目录不是 Git 仓库' }), {
+      return new RouteResponse(JSON.stringify({ error: '当前目录不是 Git 仓库' }), {
         status: 400,
         contentType: 'application/json',
       });
     }
     if (!branchInfo.branches.includes(targetBranch)) {
-      return new Response(JSON.stringify({ error: `本地分支不存在：${targetBranch}` }), {
+      return new RouteResponse(JSON.stringify({ error: `本地分支不存在：${targetBranch}` }), {
         status: 404,
         contentType: 'application/json',
       });
@@ -1049,7 +1142,7 @@ app.api(
     const res = await execFileAsync('git', ['-C', validRoot, 'checkout', targetBranch], { timeout: 15000 });
     if (res.err) {
       const msg = res.stderr.trim() || res.stdout.trim() || res.err.message || '切换分支失败';
-      return new Response(JSON.stringify({ error: msg }), {
+      return new RouteResponse(JSON.stringify({ error: msg }), {
         status: 409,
         contentType: 'application/json',
       });
@@ -1062,7 +1155,7 @@ app.api(
   'POST'
 );
 
-app.api(
+registerApi(
   '/api/search',
   (data) => {
     const rootInput = typeof data.root === 'string' ? data.root : '';
@@ -1077,14 +1170,14 @@ app.api(
   'GET'
 );
 
-app.api(
+registerApi(
   '/api/file',
   async (data) => {
     const rootInput = typeof data.root === 'string' ? data.root : '';
     const pathInput = typeof data.path === 'string' ? data.path : '';
     const resolved = resolveInsideRoot(rootInput, pathInput);
     if (!resolved || !existsSync(resolved.target)) {
-      return new Response(JSON.stringify({ error: '文件不存在或超出工作区范围' }), {
+      return new RouteResponse(JSON.stringify({ error: '文件不存在或超出工作区范围' }), {
         status: 404,
         contentType: 'application/json',
       });
@@ -1093,7 +1186,7 @@ app.api(
     const { root, target } = resolved;
     const st = statSync(target);
     if (!st.isFile()) {
-      return new Response(JSON.stringify({ error: '目标不是常规文件' }), {
+      return new RouteResponse(JSON.stringify({ error: '目标不是常规文件' }), {
         status: 400,
         contentType: 'application/json',
       });
@@ -1179,14 +1272,14 @@ app.api(
   'GET'
 );
 
-app.api(
+registerApi(
   '/api/raw',
   async (data) => {
     const rootInput = typeof data.root === 'string' ? data.root : '';
     const pathInput = typeof data.path === 'string' ? data.path : '';
     const resolved = resolveInsideRoot(rootInput, pathInput);
     if (!resolved || !existsSync(resolved.target)) {
-      return new Response('Not found', { status: 404 });
+      return new RouteResponse('Not found', { status: 404 });
     }
     const st = statSync(resolved.target);
     const ext = extname(resolved.target).toLowerCase();
@@ -1195,13 +1288,13 @@ app.api(
     const maxAllowed = isTranscodeImage ? MAX_IMAGE_TRANSCODE_BYTES : MAX_MEDIA_BYTES;
 
     if (!st.isFile() || st.size > maxAllowed) {
-      return new Response('File too large or invalid', { status: 400 });
+      return new RouteResponse('File too large or invalid', { status: 400 });
     }
 
     if (isTranscodeImage && !rawFlag) {
       try {
         const pngBuf = await transcodeImageToPng(resolved.target, st, 1, 2400);
-        return new Response(pngBuf, {
+        return new RouteResponse(pngBuf, {
           contentType: 'image/png',
           headers: {
             'Cache-Control': 'private, max-age=3600',
@@ -1209,7 +1302,7 @@ app.api(
           },
         });
       } catch (err) {
-        return new Response(err.message || '图片转码失败', { status: err.status || 500 });
+        return new RouteResponse(err.message || '图片转码失败', { status: err.status || 500 });
       }
     }
 
@@ -1222,7 +1315,7 @@ app.api(
     if (ext === '.pdf') {
       headers['Content-Disposition'] = 'inline';
     }
-    return new Response(buf, {
+    return new RouteResponse(buf, {
       contentType,
       headers,
     });
@@ -1230,7 +1323,7 @@ app.api(
   'GET'
 );
 
-app.api(
+registerApi(
   '/api/image/info',
   async (data) => {
     const rootInput = typeof data.root === 'string' ? data.root : '';
@@ -1247,7 +1340,7 @@ app.api(
       try {
         const parsed = JSON.parse(stdout);
         if (parsed.error) {
-          return new Response(JSON.stringify({ error: parsed.error }), {
+          return new RouteResponse(JSON.stringify({ error: parsed.error }), {
             status: 400,
             contentType: 'application/json',
           });
@@ -1255,7 +1348,7 @@ app.api(
         return parsed;
       } catch {}
     }
-    return new Response(JSON.stringify({ error: stderr || err?.message || '读取图片信息失败' }), {
+    return new RouteResponse(JSON.stringify({ error: stderr || err?.message || '读取图片信息失败' }), {
       status: 500,
       contentType: 'application/json',
     });
@@ -1263,7 +1356,7 @@ app.api(
   'GET'
 );
 
-app.api(
+registerApi(
   '/api/image/render',
   async (data) => {
     const rootInput = typeof data.root === 'string' ? data.root : '';
@@ -1273,7 +1366,7 @@ app.api(
 
     const frame = data.frame !== undefined ? Number.parseInt(String(data.frame), 10) : 1;
     if (!Number.isInteger(frame) || frame < 1) {
-      return new Response(JSON.stringify({ error: '无效的帧号参数' }), {
+      return new RouteResponse(JSON.stringify({ error: '无效的帧号参数' }), {
         status: 400,
         contentType: 'application/json',
       });
@@ -1289,7 +1382,7 @@ app.api(
 
     try {
       const pngBuf = await transcodeImageToPng(checked.target, checked.stat, frame, maxDim);
-      return new Response(pngBuf, {
+      return new RouteResponse(pngBuf, {
         contentType: 'image/png',
         headers: {
           'Cache-Control': 'private, max-age=3600',
@@ -1297,7 +1390,7 @@ app.api(
         },
       });
     } catch (err) {
-      return new Response(JSON.stringify({ error: err.message || '图片转码失败' }), {
+      return new RouteResponse(JSON.stringify({ error: err.message || '图片转码失败' }), {
         status: err.status || 500,
         contentType: 'application/json',
       });
@@ -1306,7 +1399,7 @@ app.api(
   'GET'
 );
 
-app.api(
+registerApi(
   '/api/pdf/info',
   async (data) => {
     const rootInput = typeof data.root === 'string' ? data.root : '';
@@ -1323,7 +1416,7 @@ app.api(
       try {
         const parsed = JSON.parse(stdout);
         if (parsed.error) {
-          return new Response(JSON.stringify({ error: parsed.error }), {
+          return new RouteResponse(JSON.stringify({ error: parsed.error }), {
             status: 400,
             contentType: 'application/json',
           });
@@ -1331,7 +1424,7 @@ app.api(
         return parsed;
       } catch {}
     }
-    return new Response(JSON.stringify({ error: stderr || err?.message || '读取 PDF 信息失败' }), {
+    return new RouteResponse(JSON.stringify({ error: stderr || err?.message || '读取 PDF 信息失败' }), {
       status: 500,
       contentType: 'application/json',
     });
@@ -1339,7 +1432,7 @@ app.api(
   'GET'
 );
 
-app.api(
+registerApi(
   '/api/pdf/page',
   async (data) => {
     const rootInput = typeof data.root === 'string' ? data.root : '';
@@ -1349,7 +1442,7 @@ app.api(
 
     const pageNum = Number.parseInt(String(data.page ?? ''), 10);
     if (!Number.isInteger(pageNum) || pageNum < 1) {
-      return new Response(JSON.stringify({ error: '无效的页码参数' }), {
+      return new RouteResponse(JSON.stringify({ error: '无效的页码参数' }), {
         status: 400,
         contentType: 'application/json',
       });
@@ -1361,7 +1454,7 @@ app.api(
 
     const cached = getPdfCache(cacheKey);
     if (cached) {
-      return new Response(cached, {
+      return new RouteResponse(cached, {
         contentType: 'image/png',
         headers: {
           'Cache-Control': 'private, max-age=3600',
@@ -1404,7 +1497,7 @@ app.api(
 
     try {
       const pngBuf = await taskPromise;
-      return new Response(pngBuf, {
+      return new RouteResponse(pngBuf, {
         contentType: 'image/png',
         headers: {
           'Cache-Control': 'private, max-age=3600',
@@ -1412,7 +1505,7 @@ app.api(
         },
       });
     } catch (err) {
-      return new Response(JSON.stringify({ error: err.message || 'PDF 页面渲染失败' }), {
+      return new RouteResponse(JSON.stringify({ error: err.message || 'PDF 页面渲染失败' }), {
         status: err.status || 500,
         contentType: 'application/json',
       });
@@ -1421,7 +1514,7 @@ app.api(
   'GET'
 );
 
-app.api(
+registerApi(
   '/api/pdf/text',
   async (data) => {
     const rootInput = typeof data.root === 'string' ? data.root : '';
@@ -1431,7 +1524,7 @@ app.api(
 
     const pageNum = Number.parseInt(String(data.page ?? ''), 10);
     if (!Number.isInteger(pageNum) || pageNum < 1) {
-      return new Response(JSON.stringify({ error: '无效的页码参数' }), {
+      return new RouteResponse(JSON.stringify({ error: '无效的页码参数' }), {
         status: 400,
         contentType: 'application/json',
       });
@@ -1451,7 +1544,7 @@ app.api(
       try {
         const parsed = JSON.parse(stdout);
         if (parsed.error) {
-          return new Response(JSON.stringify({ error: parsed.error }), {
+          return new RouteResponse(JSON.stringify({ error: parsed.error }), {
             status: 400,
             contentType: 'application/json',
           });
@@ -1459,7 +1552,7 @@ app.api(
         return parsed;
       } catch {}
     }
-    return new Response(JSON.stringify({ error: stderr || err?.message || '提取 PDF 文本失败' }), {
+    return new RouteResponse(JSON.stringify({ error: stderr || err?.message || '提取 PDF 文本失败' }), {
       status: 500,
       contentType: 'application/json',
     });
@@ -1467,23 +1560,23 @@ app.api(
   'GET'
 );
 
-app.api(
+registerApi(
   '/api/save',
   (data) => {
     const rootInput = typeof data.root === 'string' ? data.root : '';
     const pathInput = typeof data.path === 'string' ? data.path : '';
     const content = typeof data.content === 'string' ? data.content : null;
     if (content === null) {
-      return new Response(JSON.stringify({ error: '缺少文件内容' }), { status: 400, contentType: 'application/json' });
+      return new RouteResponse(JSON.stringify({ error: '缺少文件内容' }), { status: 400, contentType: 'application/json' });
     }
     const resolved = resolveInsideRoot(rootInput, pathInput);
     if (!resolved) {
-      return new Response(JSON.stringify({ error: '非法路径' }), { status: 400, contentType: 'application/json' });
+      return new RouteResponse(JSON.stringify({ error: '非法路径' }), { status: 400, contentType: 'application/json' });
     }
     try {
       atomicWriteTextFile(resolved.target, content, { allowedRoot: resolved.root });
     } catch (err) {
-      return new Response(JSON.stringify({ error: err.message || '保存文件失败' }), {
+      return new RouteResponse(JSON.stringify({ error: err.message || '保存文件失败' }), {
         status: 400,
         contentType: 'application/json',
       });
@@ -1495,7 +1588,7 @@ app.api(
   'POST'
 );
 
-app.api(
+registerApi(
   '/api/action',
   async (data) => {
     const rootInput = typeof data.root === 'string' ? data.root : '';
@@ -1506,7 +1599,7 @@ app.api(
     if (action === 'copyText') {
       const text = typeof data.text === 'string' ? data.text : '';
       if (!text || text.length > 200000) {
-        return new Response(JSON.stringify({ error: '剪贴板内容为空或超出限制' }), {
+        return new RouteResponse(JSON.stringify({ error: '剪贴板内容为空或超出限制' }), {
           status: 400,
           contentType: 'application/json',
         });
@@ -1515,7 +1608,7 @@ app.api(
         await copyTextToSystemClipboard(text);
         return { ok: true };
       } catch (err) {
-        return new Response(JSON.stringify({ error: err.message || '写入系统剪贴板失败' }), {
+        return new RouteResponse(JSON.stringify({ error: err.message || '写入系统剪贴板失败' }), {
           status: 500,
           contentType: 'application/json',
         });
@@ -1524,7 +1617,7 @@ app.api(
 
     const resolved = resolveInsideRoot(rootInput, pathInput);
     if (!resolved) {
-      return new Response(JSON.stringify({ error: '路径超出工作区范围' }), {
+      return new RouteResponse(JSON.stringify({ error: '路径超出工作区范围' }), {
         status: 400,
         contentType: 'application/json',
       });
@@ -1553,11 +1646,11 @@ app.api(
     }
     if (action === 'mkdir' || action === 'touch') {
       if (!name || name.includes('/') || name.includes('\\') || name === '.' || name === '..') {
-        return new Response(JSON.stringify({ error: '名称不合法' }), { status: 400, contentType: 'application/json' });
+        return new RouteResponse(JSON.stringify({ error: '名称不合法' }), { status: 400, contentType: 'application/json' });
       }
       const newPath = join(target, name);
       if (existsSync(newPath)) {
-        return new Response(JSON.stringify({ error: '同名文件或文件夹已存在' }), {
+        return new RouteResponse(JSON.stringify({ error: '同名文件或文件夹已存在' }), {
           status: 409,
           contentType: 'application/json',
         });
@@ -1572,11 +1665,11 @@ app.api(
     }
     if (action === 'rename') {
       if (!name || name.includes('/') || name.includes('\\') || name === '.' || name === '..') {
-        return new Response(JSON.stringify({ error: '新名称不合法' }), { status: 400, contentType: 'application/json' });
+        return new RouteResponse(JSON.stringify({ error: '新名称不合法' }), { status: 400, contentType: 'application/json' });
       }
       const newPath = join(dirname(target), name);
       if (existsSync(newPath)) {
-        return new Response(JSON.stringify({ error: '目标名称已存在' }), {
+        return new RouteResponse(JSON.stringify({ error: '目标名称已存在' }), {
           status: 409,
           contentType: 'application/json',
         });
@@ -1586,7 +1679,7 @@ app.api(
       return { ok: true, path: newPath, relPath: relative(root, newPath).split(sep).join('/') };
     }
 
-    return new Response(JSON.stringify({ error: `未知操作: ${action}` }), {
+    return new RouteResponse(JSON.stringify({ error: `未知操作: ${action}` }), {
       status: 400,
       contentType: 'application/json',
     });
@@ -1594,4 +1687,64 @@ app.api(
   'POST'
 );
 
-app.run();
+registerApi(
+  '/api/window/sync',
+  () => ({
+    syncVersion: workspaceSyncVersion,
+    workspaces: syncedWorkspaces,
+  }),
+  'GET'
+);
+
+registerApi(
+  '/api/window/popout',
+  async (data) => {
+    if (Array.isArray(data.uris) && data.uris.length > 0) {
+      syncWorkspaceRoots(data.uris);
+    }
+    const server = await ensureStandaloneServer();
+    const nextParams = new URLSearchParams({ standalone: '1' });
+    const rootInput = typeof data.root === 'string' ? data.root : '';
+    const validRoot = rootInput ? registerRoot(rootInput) : null;
+    if (validRoot) {
+      nextParams.set('root', validRoot);
+      const activeFile = typeof data.activeFile === 'string' ? data.activeFile.trim() : '';
+      if (activeFile) {
+        const resolved = resolveInsideRoot(validRoot, activeFile);
+        if (resolved && existsSync(resolved.target)) {
+          nextParams.set('file', resolved.target);
+        }
+      }
+    }
+    const launch = launchFramelessWindow(server.buildAuthUrl(`/?${nextParams.toString()}`));
+    return { ...launch, port: server.port };
+  },
+  'POST'
+);
+
+if (isCliStandalone || !app) {
+  if (cliWorkspaceArg) {
+    syncWorkspaceRoots([cliWorkspaceArg]);
+  }
+  try {
+    const server = await ensureStandaloneServer();
+    const launch = launchFramelessWindow(server.buildAuthUrl('/?standalone=1'));
+    console.log(
+      `[better-sidebar] Standalone server listening at ${server.baseUrl} (${launch.mode}: ${launch.browser})`
+    );
+  } catch (err) {
+    console.error('[better-sidebar] Failed to start standalone window:', err);
+    process.exit(1);
+  }
+} else {
+  ensureStandaloneServer()
+    .then((server) => {
+      if (process.env.BETTER_SIDEBAR_AUTO_POPOUT === '1') {
+        launchFramelessWindow(server.buildAuthUrl('/?standalone=1'));
+      }
+    })
+    .catch((err) => {
+      console.error('[better-sidebar] Standalone loopback server unavailable:', err.message);
+    });
+  app.run();
+}
